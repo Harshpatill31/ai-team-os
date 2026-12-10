@@ -1,4 +1,5 @@
 import type {
+  AnalyzeMessageResponse,
   ApproveActionResponse,
   GeneratePlanResponse,
   SemanticSearchResponse,
@@ -73,14 +74,12 @@ export async function approveAuditAction(payload: {
 }
 
 /**
- * Fires a background analysis request when a chat message is sent.
- * Errors are swallowed cleanly so chat remains responsive even if the backend isn't running yet.
+ * Calls the FastAPI chat analysis endpoint so Gemini inspects the message
+ * for blockers or status updates and returns any newly queued audit_log item.
  */
-export function analyzeMessageInBackground(payload: {
+export async function analyzeMessage(payload: {
   project_id: string;
   message: string;
-}): void {
-  void postJson<unknown>('/analyze-message', payload).catch((err: unknown) => {
-    console.warn('[analyze-message] Background AI analysis skipped:', err);
-  });
+}): Promise<AnalyzeMessageResponse> {
+  return postJson<AnalyzeMessageResponse>('/analyze-message', payload);
 }

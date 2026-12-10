@@ -1,16 +1,22 @@
-import { MessageSquare, Send } from 'lucide-react';
+import { Loader2, MessageSquare, Send } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import type { Message } from '../types/database';
 
 interface TeamChatProps {
   messages: Message[];
   projectId: string | null;
+  isAnalyzing?: boolean;
   onSendMessage: (content: string, sender: string) => Promise<void>;
 }
 
 const TEAM_SENDERS = ['Alex (PM)', 'Maya (Eng)', 'Sam (Mktg)'];
 
-export function TeamChat({ messages, projectId, onSendMessage }: TeamChatProps) {
+export function TeamChat({
+  messages,
+  projectId,
+  isAnalyzing = false,
+  onSendMessage,
+}: TeamChatProps) {
   const [draft, setDraft] = useState('');
   const [sender, setSender] = useState(TEAM_SENDERS[0]);
   const [isSending, setIsSending] = useState(false);
@@ -50,6 +56,12 @@ export function TeamChat({ messages, projectId, onSendMessage }: TeamChatProps) 
           <h2 className="text-xs font-bold uppercase tracking-wider text-stone-700">
             Live Team Chat
           </h2>
+          {isAnalyzing && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-purple-100 px-2 py-0.5 text-[10px] font-semibold text-[#7C3AED]">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              AI analyzing…
+            </span>
+          )}
         </div>
         <select
           value={sender}

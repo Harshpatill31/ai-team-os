@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { analyzeMessageInBackground, approveAuditAction } from '../lib/api';
+import { analyzeMessage, approveAuditAction } from '../lib/api';
 import { ensureDefaultProjectSeeded } from '../lib/seed';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type {
@@ -28,6 +28,7 @@ export interface WorkspaceDataState {
   error: string | null;
   realtimeConnected: boolean;
   isConfigured: boolean;
+  isAnalyzingChat: boolean;
   actionBanner: { type: 'error' | 'info'; message: string } | null;
   clearActionBanner: () => void;
   cycleTaskStatus: (task: Task) => Promise<void>;
@@ -46,6 +47,7 @@ export function useWorkspaceData(): WorkspaceDataState {
   const [loading, setLoading] = useState<boolean>(isSupabaseConfigured);
   const [error, setError] = useState<string | null>(null);
   const [realtimeConnected, setRealtimeConnected] = useState<boolean>(false);
+  const [isAnalyzingChat, setIsAnalyzingChat] = useState<boolean>(false);
   const [actionBanner, setActionBanner] = useState<{
     type: 'error' | 'info';
     message: string;
@@ -333,11 +335,35 @@ export function useWorkspaceData(): WorkspaceDataState {
         setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
       }
 
-      // Immediately fire background POST request to FastAPI /analyze-message
-      analyzeMessageInBackground({
+      // Immediately analyze message via FastAPI (VITE_API_URL) and sync any pending approval item
+      setIsAnalyzingChat(true);
+      void analyzeMessage({
         project_id: project.id,
         message: trimmed,
-      });
+      })
+        .then((res) => {
+          const createdLog = res.audit_log;
+          if (createdLog && createdLog.status === 'Pending') {
+            setAuditLogs((prev) =>
+              prev.some((item) => item.id === createdLog.id)
+                ? prev
+                : [createdLog, ...prev],
+            );
+          }
+        })
+        .catch((err: unknown) => {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Chat analysis request to AI backend failed.';
+          setActionBanner({
+            type: 'error',
+            message: msg,
+          });
+        })
+        .finally(() => {
+          setIsAnalyzingChat(false);
+        });
     },
     [project],
   );
@@ -352,6 +378,7 @@ export function useWorkspaceData(): WorkspaceDataState {
     error,
     realtimeConnected,
     isConfigured: isSupabaseConfigured,
+    isAnalyzingChat,
     actionBanner,
     clearActionBanner: () => setActionBanner(null),
     cycleTaskStatus,

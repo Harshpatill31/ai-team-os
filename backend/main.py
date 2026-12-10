@@ -80,24 +80,33 @@ class MessageAnalysisSchema(BaseModel):
         ...,
         description="True if the message reports a delay, blocker, outage, or risk to a task",
     )
+    is_status_update: bool = Field(
+        default=False,
+        description="True if the message reports progress, completion, or a status change on a task",
+    )
+    proposed_status: Literal["Blocked", "In-Progress", "Done", "Todo"] | None = Field(
+        default=None,
+        description="The new status implied by the message ('Blocked', 'In-Progress', 'Done', or 'Todo'), or null",
+    )
     delayed_task_id: str | None = Field(
         default=None,
-        description="UUID of the delayed or blocked task from the provided list, or null",
+        description="UUID of the affected task from the provided list, or null",
     )
     delayed_task_title: str | None = Field(
         default=None,
-        description="Exact title of the delayed or blocked task, or null",
+        description="Exact title of the affected task, or null",
     )
     reason: str = Field(default="", description="Short reason for the classification")
     suggested_ai_brief: str = Field(
         default="",
-        description="1-sentence executive launch brief summarizing the risk and impact",
+        description="1-sentence executive launch brief reflecting the updated status or risk",
     )
 
 
 class AnalyzeMessageResponse(BaseModel):
     status: str
     blocker_detected: bool
+    update_detected: bool = False
     reason: str = ""
     audit_log: dict[str, Any] | None = None
 
@@ -498,9 +507,11 @@ def analyze_message(payload: AnalyzeMessageRequest) -> AnalyzeMessageResponse:
 
     analysis_prompt = (
         "You are monitoring team chat for a software product launch.\n"
-        "Determine whether the latest chat message indicates that any existing task is delayed, blocked, failing, or at risk.\n"
-        "Only return `is_blocker = true` if the message genuinely signals a delay, blocker, outage, or risk to one of the tasks below.\n"
-        "If `is_blocker = true`, return the matching `delayed_task_id` and `delayed_task_title` from the task list, plus a 1-sentence `suggested_ai_brief`.\n\n"
+        "Determine whether the latest chat message indicates that any existing task is:\n"
+        "1) delayed, blocked, failing, or at risk (`is_blocker = true`, `proposed_status = 'Blocked'`), OR\n"
+        "2) started, in progress, reopened, or completed (`is_status_update = true`, `proposed_status` in ['In-Progress', 'Done', 'Todo']).\n"
+        "Only flag a change if the message clearly refers to one of the project tasks below and implies a different status.\n"
+        "Return the matching `delayed_task_id` and `delayed_task_title` from the task list, `proposed_status`, and a 1-sentence `suggested_ai_brief`.\n\n"
         f"Project Tasks:\n{task_lines}\n\n"
         f"Task Dependencies:\n{dep_lines}\n\n"
         f"Chat Message:\n\"{message_text}\""
@@ -526,51 +537,89 @@ def analyze_message(payload: AnalyzeMessageRequest) -> AnalyzeMessageResponse:
             detail=f"Gemini message analysis failed: {exc}",
         ) from exc
 
-    if not analysis.is_blocker:
+    if not analysis.is_blocker and not analysis.is_status_update:
         return AnalyzeMessageResponse(
             status="ok",
             blocker_detected=False,
+            update_detected=False,
             reason=analysis.reason,
         )
 
-    blocked_task: dict[str, Any] | None = None
+    target_task: dict[str, Any] | None = None
     if analysis.delayed_task_id:
-        blocked_task = tasks_by_id.get(analysis.delayed_task_id.strip())
-    if blocked_task is None and analysis.delayed_task_title:
-        blocked_task = tasks_by_title.get(analysis.delayed_task_title.strip().lower())
+        target_task = tasks_by_id.get(analysis.delayed_task_id.strip())
+    if target_task is None and analysis.delayed_task_title:
+        target_task = tasks_by_title.get(analysis.delayed_task_title.strip().lower())
 
-    if blocked_task is None:
+    if target_task is None:
         return AnalyzeMessageResponse(
             status="ok",
             blocker_detected=False,
-            reason="Blocker signal detected, but no matching task was identified.",
+            update_detected=False,
+            reason="Signal detected, but no matching task was identified.",
         )
 
-    # 4. Deterministic BFS over task_dependencies to find all downstream tasks
-    blocked_task_id = str(blocked_task["id"])
-    downstream_tasks = find_downstream_tasks(blocked_task_id, dependencies, tasks_by_id)
-    downstream_count = len(downstream_tasks)
-    new_health_score = max(20, 100 - (1 + downstream_count) * 12)
-
-    downstream_suffix = (
-        f"impacts {downstream_count} downstream task{'s' if downstream_count != 1 else ''}"
-    )
-    description = (
-        f"Mark '{blocked_task['title']}' as BLOCKED ({downstream_suffix}) & set Launch Health to At Risk"
-    )
-    new_ai_brief = (
-        analysis.suggested_ai_brief.strip()
-        or f"Launch at risk: '{blocked_task['title']}' is blocked, impacting {downstream_count} downstream task(s)."
+    target_task_id = str(target_task["id"])
+    new_status: Literal["Blocked", "In-Progress", "Done", "Todo"] = (
+        "Blocked"
+        if analysis.is_blocker
+        else (analysis.proposed_status or "In-Progress")
     )
 
-    proposed_payload = {
-        "blocked_task_id": blocked_task_id,
-        "blocked_task_title": blocked_task["title"],
-        "downstream_count": downstream_count,
-        "downstream_task_ids": [str(t["id"]) for t in downstream_tasks],
-        "new_health_score": new_health_score,
-        "new_ai_brief": new_ai_brief,
-    }
+    if new_status == "Blocked":
+        # 4a. Deterministic BFS over task_dependencies to find all downstream tasks
+        downstream_tasks = find_downstream_tasks(target_task_id, dependencies, tasks_by_id)
+        downstream_count = len(downstream_tasks)
+        new_health_score = max(20, 100 - (1 + downstream_count) * 12)
+        new_health_status = "At Risk"
+        action_type = "MARK_TASK_BLOCKED"
+
+        downstream_suffix = (
+            f"impacts {downstream_count} downstream task{'s' if downstream_count != 1 else ''}"
+        )
+        description = (
+            f"Mark '{target_task['title']}' as BLOCKED ({downstream_suffix}) & set Launch Health to At Risk"
+        )
+        new_ai_brief = (
+            analysis.suggested_ai_brief.strip()
+            or f"Launch at risk: '{target_task['title']}' is blocked, impacting {downstream_count} downstream task(s)."
+        )
+        proposed_payload: dict[str, Any] = {
+            "blocked_task_id": target_task_id,
+            "target_task_id": target_task_id,
+            "blocked_task_title": target_task["title"],
+            "new_status": "Blocked",
+            "new_health_status": new_health_status,
+            "downstream_count": downstream_count,
+            "downstream_task_ids": [str(t["id"]) for t in downstream_tasks],
+            "new_health_score": new_health_score,
+            "new_ai_brief": new_ai_brief,
+        }
+    else:
+        # 4b. Non-blocker status update (e.g., In-Progress, Done, Todo)
+        remaining_blocked = sum(
+            1
+            for t in tasks
+            if str(t["id"]) != target_task_id and t.get("status") == "Blocked"
+        )
+        new_health_status = "At Risk" if remaining_blocked > 0 else "Healthy"
+        new_health_score = max(20, 100 - remaining_blocked * 12)
+        action_type = "UPDATE_TASK_STATUS"
+        description = (
+            f"Update '{target_task['title']}' status to {new_status.upper()}"
+        )
+        new_ai_brief = (
+            analysis.suggested_ai_brief.strip()
+            or f"'{target_task['title']}' updated to {new_status} based on team chat."
+        )
+        proposed_payload = {
+            "target_task_id": target_task_id,
+            "target_task_title": target_task["title"],
+            "new_status": new_status,
+            "new_health_status": new_health_status,
+            "new_health_score": new_health_score,
+            "new_ai_brief": new_ai_brief,
+        }
 
     # 5. Insert approval-gated action into audit_logs (never mutate tasks directly)
     try:
@@ -579,7 +628,7 @@ def analyze_message(payload: AnalyzeMessageRequest) -> AnalyzeMessageResponse:
             .insert(
                 {
                     "project_id": payload.project_id,
-                    "action_type": "MARK_TASK_BLOCKED",
+                    "action_type": action_type,
                     "description": description,
                     "proposed_payload": proposed_payload,
                     "status": "Pending",
@@ -596,7 +645,8 @@ def analyze_message(payload: AnalyzeMessageRequest) -> AnalyzeMessageResponse:
 
     return AnalyzeMessageResponse(
         status="ok",
-        blocker_detected=True,
+        blocker_detected=(new_status == "Blocked"),
+        update_detected=True,
         reason=analysis.reason,
         audit_log=created_log,
     )
@@ -645,11 +695,14 @@ def approve_action(payload: ApproveActionRequest) -> ApproveActionResponse:
         if not isinstance(raw_payload, dict):
             raw_payload = {}
 
-        blocked_task_id = raw_payload.get("blocked_task_id")
-        if blocked_task_id:
+        target_task_id = raw_payload.get("target_task_id") or raw_payload.get(
+            "blocked_task_id"
+        )
+        target_status = raw_payload.get("new_status") or "Blocked"
+        if target_task_id:
             try:
-                sb.table("tasks").update({"status": "Blocked"}).eq(
-                    "id", blocked_task_id
+                sb.table("tasks").update({"status": target_status}).eq(
+                    "id", target_task_id
                 ).execute()
             except Exception as exc:
                 raise HTTPException(
@@ -657,7 +710,10 @@ def approve_action(payload: ApproveActionRequest) -> ApproveActionResponse:
                     detail=f"Failed to update task status: {exc}",
                 ) from exc
 
-        project_updates: dict[str, Any] = {"health_status": "At Risk"}
+        default_health = "At Risk" if target_status == "Blocked" else "Healthy"
+        project_updates: dict[str, Any] = {
+            "health_status": raw_payload.get("new_health_status") or default_health
+        }
         if raw_payload.get("new_health_score") is not None:
             project_updates["health_score"] = int(raw_payload["new_health_score"])
         if raw_payload.get("new_ai_brief"):

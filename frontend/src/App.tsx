@@ -19,6 +19,7 @@ export function App() {
     error,
     realtimeConnected,
     isConfigured,
+    isAnalyzingChat,
     actionBanner,
     clearActionBanner,
     cycleTaskStatus,
@@ -128,6 +129,7 @@ export function App() {
               <TeamChat
                 messages={messages}
                 projectId={project?.id ?? null}
+                isAnalyzing={isAnalyzingChat}
                 onSendMessage={sendMessage}
               />
             </aside>

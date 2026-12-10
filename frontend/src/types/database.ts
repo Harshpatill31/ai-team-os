@@ -73,3 +73,11 @@ export interface ApproveActionResponse {
   status?: string;
   message?: string;
 }
+
+export interface AnalyzeMessageResponse {
+  status?: string;
+  blocker_detected?: boolean;
+  update_detected?: boolean;
+  reason?: string;
+  audit_log?: AuditLog | null;
+}
